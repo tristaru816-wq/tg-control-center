@@ -21,6 +21,17 @@ def diagnostic(step, error=None):
             detail += ' Telegram 要求等待 ' + str(error.seconds) + ' 秒'
     print('[' + timestamp + '] ' + step + detail, flush=True)
 
+async def telegram_request(awaitable):
+    """Keep a cancelled Telegram future from stopping the worker."""
+    try:
+        return await awaitable
+    except asyncio.CancelledError as error:
+        task = asyncio.current_task()
+        # Parent cancellation belongs to Ctrl+C or asyncio.timeout.
+        if task is not None and task.cancelling():
+            raise
+        raise ConnectionError('TG_REQUEST_CANCELLED') from error
+
 class Busy(CloudError):pass
 class Engine:
     def __init__(self,cloud,root,worker_id,accounts):
@@ -38,11 +49,11 @@ class Engine:
             cl=self.client(aid)
             try:
                 async with asyncio.timeout(25):
-                    await cl.connect()
-                    if await cl.is_user_authorized():self.ready.add(aid)
+                    await telegram_request(cl.connect())
+                    if await telegram_request(cl.is_user_authorized()):self.ready.add(aid)
             except Exception:pass
             finally:
-                try:await asyncio.wait_for(cl.disconnect(),3)
+                try:await asyncio.wait_for(telegram_request(cl.disconnect()),3)
                 except Exception:pass
     def mutate(self,fn,attempts=4):
         for _ in range(attempts):
@@ -58,7 +69,7 @@ class Engine:
         def change(d):
             lease=d.get('desktopLease',{})
             if lease.get('owner')!=self.worker_id and lease.get('until',0)>d['_serverNow']:raise Busy('另一台電腦正在執行，這台等待接手')
-            st=d.get('desktopStatus',{});st['history']=today_history(st.get('history',[]));st.update({'workerId':self.worker_id,'version':'3.4','lastSeen':d['_serverNow'],'online':not offline,'readyAccounts':sorted(self.ready)})
+            st=d.get('desktopStatus',{});st['history']=today_history(st.get('history',[]));st.update({'workerId':self.worker_id,'version':'3.6','lastSeen':d['_serverNow'],'online':not offline,'readyAccounts':sorted(self.ready)})
             return {'desktopLease':{'owner':self.worker_id,'until':d['_serverNow']+(0 if offline else 120)},'desktopStatus':st},None
         diagnostic('正在回報 Firebase 心跳…')
         self.mutate(change);self.last_renew=time.monotonic()
@@ -110,14 +121,14 @@ class Engine:
         cooldown=0;cl=self.client(aid)
         try:
             async with asyncio.timeout(30):
-                await cl.connect()
-                if not await cl.is_user_authorized():
+                await telegram_request(cl.connect())
+                if not await telegram_request(cl.is_user_authorized()):
                     self.ready.discard(aid);raise RuntimeError('TG_LOGIN_REQUIRED')
-                await cl.get_me()
-                await cl(UpdateStatusRequest(offline=False))
+                await telegram_request(cl.get_me())
+                await telegram_request(cl(UpdateStatusRequest(offline=False)))
                 if plan['mode']=='send':
                     target=plan['target'];target=int(target) if target.lstrip('-').isdigit() else target
-                    result=await cl.send_message(target,plan['message'],parse_mode=None)
+                    result=await telegram_request(cl.send_message(target,plan['message'],parse_mode=None))
                     detail=f'Telegram 已接受訊息 ID {result.id}（未驗證機器人回覆）'
         except errors.FloodWaitError as e:
             status,detail='wait',f'Telegram 限流，等待 {e.seconds} 秒；本時段不補發'
@@ -128,7 +139,7 @@ class Engine:
             if status=='ok':self.holds[aid]={'until':time.monotonic()+300,'refresh':time.monotonic()+45}
             else:
                 self.holds.pop(aid,None)
-                try:await asyncio.wait_for(cl.disconnect(),3)
+                try:await asyncio.wait_for(telegram_request(cl.disconnect()),3)
                 except Exception:pass
         if status=='ok':detail='TG 上線請求成功，維持連線 5 分鐘；'+detail
         self.sql.execute('UPDATE runs SET status=?, detail=? WHERE aid=? AND slot=?',(status,detail,aid,key));self.sql.commit()
@@ -147,21 +158,21 @@ class Engine:
                 if not active:
                     stage='結束連線並送出離線狀態'
                     if self.own(d):
-                        async with asyncio.timeout(10):await cl(UpdateStatusRequest(offline=True))
-                    await asyncio.wait_for(cl.disconnect(),3);self.holds.pop(aid,None)
+                        async with asyncio.timeout(10):await telegram_request(cl(UpdateStatusRequest(offline=True)))
+                    await asyncio.wait_for(telegram_request(cl.disconnect()),3);self.holds.pop(aid,None)
                 elif time.monotonic()>=h['refresh']:
                     stage='更新 Telegram 在線狀態'
-                    async with asyncio.timeout(10):await cl(UpdateStatusRequest(offline=False))
+                    async with asyncio.timeout(10):await telegram_request(cl(UpdateStatusRequest(offline=False)))
                     h['refresh']=time.monotonic()+45
             except Exception as error:
                 diagnostic('帳號 '+str(self.accounts.get(aid,{}).get('name',aid))+'／'+stage, error)
                 self.holds.pop(aid,None)
-                try:await asyncio.wait_for(cl.disconnect(),3)
+                try:await asyncio.wait_for(telegram_request(cl.disconnect()),3)
                 except Exception:pass
                 try:self.report(aid,{'status':'unknown','blocked':True,'kind':'operation','detail':'維持在線中斷 ['+type(error).__name__+']，步驟：'+stage+'；請核對後解除暫停'})
                 except Exception:pass
     async def run(self):
-        diagnostic('TG 執行核心 v3.4，開始檢查本機登入')
+        diagnostic('TG 執行核心 v3.6，開始檢查本機登入')
         await self.discover()
         print(f'{len(self.ready)} 個本機 TG 帳號可用。請用手機後台設定「電腦執行」排程。')
         print('保持此視窗開啟；按 Ctrl+C 停止。電腦睡眠或斷網時不執行。')
@@ -196,7 +207,7 @@ class Engine:
             try:self.heartbeat(offline=True)
             except Exception:pass
             for cl in self.clients.values():
-                try:await asyncio.wait_for(cl.disconnect(),3)
+                try:await asyncio.wait_for(telegram_request(cl.disconnect()),3)
                 except Exception:pass
             self.sql.close()
 
