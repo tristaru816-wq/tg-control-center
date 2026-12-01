@@ -10,6 +10,17 @@ from telethon.tl.functions.account import UpdateStatusRequest
 from cloud import CloudError,Conflict
 from scheduling import TZ,slot
 
+def diagnostic(step, error=None):
+    timestamp = datetime.now(TZ).strftime('%H:%M:%S')
+    detail = ''
+    if error is not None:
+        detail = ' [' + type(error).__name__ + ']'
+        if isinstance(error, CloudError):
+            detail += ' ' + str(error)
+        elif isinstance(error, errors.FloodWaitError):
+            detail += ' Telegram 要求等待 ' + str(error.seconds) + ' 秒'
+    print('[' + timestamp + '] ' + step + detail, flush=True)
+
 class Busy(CloudError):pass
 class Engine:
     def __init__(self,cloud,root,worker_id,accounts):
@@ -47,9 +58,11 @@ class Engine:
         def change(d):
             lease=d.get('desktopLease',{})
             if lease.get('owner')!=self.worker_id and lease.get('until',0)>d['_serverNow']:raise Busy('另一台電腦正在執行，這台等待接手')
-            st=d.get('desktopStatus',{});st['history']=today_history(st.get('history',[]));st.update({'workerId':self.worker_id,'version':'3.0','lastSeen':d['_serverNow'],'online':not offline,'readyAccounts':sorted(self.ready)})
+            st=d.get('desktopStatus',{});st['history']=today_history(st.get('history',[]));st.update({'workerId':self.worker_id,'version':'3.4','lastSeen':d['_serverNow'],'online':not offline,'readyAccounts':sorted(self.ready)})
             return {'desktopLease':{'owner':self.worker_id,'until':d['_serverNow']+(0 if offline else 120)},'desktopStatus':st},None
+        diagnostic('正在回報 Firebase 心跳…')
         self.mutate(change);self.last_renew=time.monotonic()
+        diagnostic('Firebase 心跳回報成功' if not offline else '已回報執行器停止')
     def report(self,aid,value):
         def change(d):
             if not self.own(d):raise Busy('已失去執行權，不再更新狀態')
@@ -124,6 +137,7 @@ class Engine:
     async def maintain_holds(self):
         for aid,h in list(self.holds.items()):
             cl=self.client(aid)
+            stage='檢查 Firebase 執行權與排程'
             try:
                 if time.monotonic()-self.last_renew>30:self.heartbeat()
                 d=self.cloud.get()
@@ -131,20 +145,24 @@ class Engine:
                 allowed=any(a.get('id')==aid for a in d.get('dashboard',{}).get('accounts',[]))
                 active=self.own(d) and allowed and not d.get('desktopStatus',{}).get('accounts',{}).get(aid,{}).get('blocked') and p.get('enabled') and time.monotonic()<h['until']
                 if not active:
+                    stage='結束連線並送出離線狀態'
                     if self.own(d):
                         async with asyncio.timeout(10):await cl(UpdateStatusRequest(offline=True))
                     await asyncio.wait_for(cl.disconnect(),3);self.holds.pop(aid,None)
                 elif time.monotonic()>=h['refresh']:
+                    stage='更新 Telegram 在線狀態'
                     async with asyncio.timeout(10):await cl(UpdateStatusRequest(offline=False))
                     h['refresh']=time.monotonic()+45
-            except Exception:
+            except Exception as error:
+                diagnostic('帳號 '+str(self.accounts.get(aid,{}).get('name',aid))+'／'+stage, error)
                 self.holds.pop(aid,None)
                 try:await asyncio.wait_for(cl.disconnect(),3)
                 except Exception:pass
-                try:self.report(aid,{'status':'unknown','blocked':True,'kind':'operation','detail':'維持在線中斷，請確認連線後解除暫停'})
+                try:self.report(aid,{'status':'unknown','blocked':True,'kind':'operation','detail':'維持在線中斷 ['+type(error).__name__+']，步驟：'+stage+'；請核對後解除暫停'})
                 except Exception:pass
     async def run(self):
-        print('正在檢查本機 TG 登入…');await self.discover()
+        diagnostic('TG 執行核心 v3.4，開始檢查本機登入')
+        await self.discover()
         print(f'{len(self.ready)} 個本機 TG 帳號可用。請用手機後台設定「電腦執行」排程。')
         print('保持此視窗開啟；按 Ctrl+C 停止。電腦睡眠或斷網時不執行。')
         try:
@@ -152,6 +170,7 @@ class Engine:
                 try:
                     if time.monotonic()-self.last_renew>30:self.heartbeat()
                     await self.maintain_holds()
+                    diagnostic('讀取 Firebase 排程…')
                     d=self.cloud.get();ids=[x['id'] for x in d.get('dashboard',{}).get('accounts',[])[:50]]
                     for aid in ids:
                         if aid not in self.accounts or aid not in self.ready:continue
@@ -167,11 +186,12 @@ class Engine:
                         if time.monotonic()-self.last_renew>30:self.heartbeat()
                         await self.run_account(aid)
                         await self.maintain_holds()
+                    diagnostic('本輪同步完成，15 秒後繼續')
                     await asyncio.sleep(15)
                 except (CloudError,OSError,ValueError) as e:
-                    print('暫停 TG 執行：'+str(e));await asyncio.sleep(15)
+                    diagnostic('同步暫停，15 秒後重試', e);await asyncio.sleep(15)
                 except Exception as e:
-                    print('暫停 TG 執行：'+type(e).__name__);await asyncio.sleep(15)
+                    diagnostic('同步暫停，15 秒後重試', e);await asyncio.sleep(15)
         finally:
             try:self.heartbeat(offline=True)
             except Exception:pass
