@@ -1,0 +1,6 @@
+const vm=require('node:vm'),fs=require('node:fs'),assert=require('node:assert/strict');
+const nodes={},handlers={};for(const id of ['notificationSettings','notificationStatus','notificationEnable','notificationDisable','notificationTest','notificationRefresh'])nodes[id]={disabled:false,textContent:'',classList:{remove(){},add(){}}};
+const context={document:{getElementById:id=>nodes[id]},window:{addEventListener:(n,cb)=>handlers[n]=cb,PushManager:{},Notification:{},getTgIdToken:async()=> 'dummy'},navigator:{userAgent:'iPhone',standalone:true,serviceWorker:{}},matchMedia:()=>({matches:true}),Notification:{permission:'default'},setTimeout,clearTimeout,AbortController,fetch:async()=>{throw Error('not deployed');}};
+vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../notifications.js'),'utf8'),context);
+handlers['tg-notification-auth']({detail:{ready:true}});
+setImmediate(()=>{assert.match(nodes.notificationStatus.textContent,/尚未啟用/);assert.equal(nodes.notificationEnable.disabled,true);handlers['tg-notification-auth']({detail:{ready:false}});assert.equal(nodes.notificationEnable.disabled,true);console.log('PASS: undeployed backend never enables subscription; logout disables controls.');});
